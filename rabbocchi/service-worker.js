@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rabbocchi-v5-parziale';
+const CACHE_NAME = 'rabbocchi-v6-priorita';
 
 const ASSETS = [
   './',
