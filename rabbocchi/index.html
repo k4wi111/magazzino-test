@@ -84,6 +84,10 @@
   </div></nav>
 </div>
 <main>
+  <div id="archive-warning" class="notice" role="alert" hidden>
+    L’archivio locale non è leggibile. Apri Impostazioni per scaricare l’originale o ripristinare un backup.
+    <button class="btn secondary small" onclick="setPage('settings')">Impostazioni</button>
+  </div>
   <section id="dashboard" class="section active"></section>
   <section id="history" class="section"></section>
   <section id="maintenance" class="section"></section>
@@ -96,6 +100,7 @@
 'use strict';
 const STORAGE_KEY='rabbocchiMuletti_state_v2';
 const DATA_VERSION=2;
+const RECOVERY_KEY=STORAGE_KEY+'_recovery';
 const STATUS={rabboccato:'Rabboccato',non_necessario:'Non necessario',parziale:'Parziale',guasto:'Guasto / fuori servizio'};
 const TYPES=['Cambio gomme','Cambio olio','Ingrassaggio','Controllo catene','Controllo forche','Altro intervento','Problema da risolvere'];
 const PRIORITIES=['Bassa','Normale','Alta','Urgente'];
@@ -111,7 +116,7 @@ const VEHICLE_IMAGES={
   [VIDS.tel]:'images/vehicles/lungo.webp',
   [VIDS.arm]:'images/vehicles/armanni.webp'
 };
-function vehicleImageSrc(id){return VEHICLE_IMAGES[id]||''}
+function vehicleImageSrc(id){return hasOwn(VEHICLE_IMAGES,id)?VEHICLE_IMAGES[id]:''}
 function vehiclePhoto(v,cls='vehicle-thumb'){
   const src=vehicleImageSrc(v.id);
   return src
@@ -149,30 +154,148 @@ function seedState(){
   ];
   return {dataVersion:DATA_VERSION,seeded:true,vehicles,waterRecords,maintenances,historicalEvents,notifications:{},settings:{notificationsEnabled:false}};
 }
-function migrateState(s){
-  if(!s||typeof s!=='object')return seedState();
-  if(!Array.isArray(s.vehicles)||!Array.isArray(s.waterRecords))return seedState();
-  if((s.dataVersion||0)<2){
-    const seed=seedState();
-    const hasManual=s.waterRecords.some(r=>r.source!=='import');
-    if(!hasManual)return seed;
-    const manualWater=s.waterRecords.filter(r=>r.source!=='import');
-    const manualM=(s.maintenances||[]).filter(r=>r.source!=='import');
-    seed.waterRecords.push(...manualWater.filter(r=>!seed.waterRecords.some(x=>x.id===r.id)));
-    seed.maintenances.push(...manualM.filter(r=>!seed.maintenances.some(x=>x.id===r.id)));
-    return seed;
-  }
-  return s;
+const isRecord=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const hasOwn=(object,key)=>Object.prototype.hasOwnProperty.call(object,key);
+const safeId=value=>typeof value==='string'&&/^[A-Za-z0-9_-]+$/.test(value);
+function dateValue(value){
+  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
+  const timestamp=Date.parse(value);
+  return Number.isFinite(timestamp)&&new Date(timestamp).toISOString().slice(0,10)===value;
 }
-function loadState(){try{const raw=localStorage.getItem(STORAGE_KEY);if(!raw){const s=seedState();saveState(s);return s}const s=migrateState(JSON.parse(raw));saveState(s);return s}catch(e){const s=seedState();saveState(s);return s}}
-function saveState(s=state){localStorage.setItem(STORAGE_KEY,JSON.stringify(s))}
-let state=loadState();
+const optionalDate=value=>value==null||value===''||dateValue(value);
+
+function validateList(list,entryIsValid){
+  if(!Array.isArray(list))throw new Error('Elenco mancante.');
+  const ids=new Set();
+  for(const entry of list){
+    if(!isRecord(entry)||!safeId(entry.id)||ids.has(entry.id)||!entryIsValid(entry)){
+      throw new Error('Registrazione non valida.');
+    }
+    ids.add(entry.id);
+  }
+  return ids;
+}
+
+function readArchive(raw,{requireVersion=false}={}){
+  const archive=JSON.parse(raw);
+  if(!isRecord(archive))throw new Error('Archivio non valido.');
+  const version=hasOwn(archive,'dataVersion')?archive.dataVersion:(requireVersion?null:0);
+  if(!Number.isInteger(version)||version<0||version>DATA_VERSION)throw new Error('Versione non supportata.');
+  // Completa solo i campi assenti delle versioni precedenti, conservando le loro anagrafiche.
+  if(version<DATA_VERSION){
+    archive.dataVersion=DATA_VERSION;
+    if(!hasOwn(archive,'maintenances'))archive.maintenances=[];
+    if(!hasOwn(archive,'historicalEvents'))archive.historicalEvents=[];
+    if(!hasOwn(archive,'notifications'))archive.notifications={};
+    if(!hasOwn(archive,'settings'))archive.settings={notificationsEnabled:false};
+  }
+  validateArchive(archive);
+  return archive;
+}
+
+function validateArchive(archive){
+  const vehicles=validateList(archive.vehicles,v=>
+    typeof v.name==='string'&&v.name.trim()!==''&&typeof v.active==='boolean'&&
+    (v.sort==null||Number.isFinite(v.sort))&&
+    (v.previousNames==null||(Array.isArray(v.previousNames)&&v.previousNames.every(n=>typeof n==='string')))
+  );
+  validateList(archive.waterRecords,r=>
+    vehicles.has(r.vehicleId)&&(dateValue(r.date)||r.date==='')&&hasOwn(STATUS,r.status)
+  );
+  validateList(archive.maintenances,m=>
+    vehicles.has(m.vehicleId)&&typeof m.title==='string'&&typeof m.type==='string'&&
+    dateValue(m.dateCreated)&&optionalDate(m.dueDate)&&optionalDate(m.completedAt)&&
+    PRIORITIES.includes(m.priority)&&MSTATUSES.includes(m.status)
+  );
+  validateList(archive.historicalEvents,e=>
+    dateValue(e.date)&&typeof e.type==='string'&&typeof e.description==='string'&&
+    (e.details==null||isRecord(e.details))&&
+    (e.assignedVehicleId==null||e.assignedVehicleId===''||vehicles.has(e.assignedVehicleId))
+  );
+  if(!isRecord(archive.notifications)||!Object.values(archive.notifications).every(isRecord)||
+    !isRecord(archive.settings)||typeof archive.settings.notificationsEnabled!=='boolean'){
+    throw new Error('Impostazioni mancanti o non valide.');
+  }
+}
+
+function loadArchive(){
+  try{
+    const raw=localStorage.getItem(STORAGE_KEY);
+    return {archive:raw===null?seedState():readArchive(raw),unreadable:false};
+  }catch(e){
+    return {archive:{dataVersion:DATA_VERSION,vehicles:[],waterRecords:[],maintenances:[],
+      historicalEvents:[],notifications:{},settings:{notificationsEnabled:false}},unreadable:true};
+  }
+}
+
+let state;
+let archiveUnreadable;
+function refreshArchive(){
+  const {archive,unreadable}=loadArchive();
+  state=archive;
+  archiveUnreadable=unreadable;
+  document.getElementById('archive-warning').hidden=!unreadable;
+}
+refreshArchive();
+
+function withArchiveLock(work){
+  if(navigator.locks)return navigator.locks.request(STORAGE_KEY,work);
+  // Una transazione readwrite serializza le finestre dei browser senza Web Locks.
+  return new Promise((resolve,reject)=>{
+    const request=indexedDB.open(STORAGE_KEY+'_lock',1);
+    request.onupgradeneeded=()=>request.result.createObjectStore('lock');
+    request.onerror=()=>reject(request.error);
+    request.onsuccess=()=>{
+      const db=request.result;
+      try{
+        const transaction=db.transaction('lock','readwrite');
+        transaction.oncomplete=()=>db.close();
+        transaction.onabort=()=>{db.close();reject(transaction.error)};
+        transaction.objectStore('lock').get('archive').onsuccess=()=>{
+          try{resolve(work())}catch(e){reject(e)}
+        };
+      }catch(e){db.close();reject(e)}
+    };
+  });
+}
+
+let savingArchive=false;
+async function saveArchive(update,{onError=alert,restore=null}={}){
+  if(savingArchive)return false;
+  savingArchive=true;
+  try{
+    await withArchiveLock(()=>{
+      const raw=localStorage.getItem(STORAGE_KEY);
+      let candidate;
+      if(restore){
+        if(raw!==restore.previous)throw new Error('L’archivio è cambiato in un’altra finestra. Ripeti il ripristino.');
+        candidate=restore.archive;
+        if(raw!==null){
+          try{readArchive(raw)}catch(e){localStorage.setItem(RECOVERY_KEY,raw)}
+        }
+      }else{
+        try{candidate=raw===null?seedState():readArchive(raw)}
+        catch(e){throw new Error('Archivio locale illeggibile. Apri Impostazioni per recuperare i dati.')}
+        if(update(candidate)===false)return;
+        validateArchive(candidate);
+      }
+      localStorage.setItem(STORAGE_KEY,JSON.stringify(candidate));
+      state=candidate;
+      archiveUnreadable=false;
+      document.getElementById('archive-warning').hidden=true;
+    });
+    return true;
+  }catch(e){
+    onError(e instanceof Error&&e.name==='Error'?e.message:'Salvataggio non riuscito. Riprova.');
+    return false;
+  }finally{savingArchive=false}
+}
 const getVehicle=id=>state.vehicles.find(v=>v.id===id);
 const activeVehicles=()=>state.vehicles.filter(v=>v.active).sort((a,b)=>(a.sort??999)-(b.sort??999));
 const allVehicles=()=>[...state.vehicles].sort((a,b)=>(a.sort??999)-(b.sort??999));
-const vehicleWater=id=>state.waterRecords.filter(r=>r.vehicleId===id).reverse().sort((a,b)=>b.date.localeCompare(a.date));
-function waterInfo(id){
-  const records=vehicleWater(id);
+const vehicleWater=(id,archive=state)=>archive.waterRecords.filter(r=>r.vehicleId===id).reverse().sort((a,b)=>b.date.localeCompare(a.date));
+function waterInfo(id,archive=state){
+  const records=vehicleWater(id,archive);
   const latest=records[0]||null;
   const refill=records.find(r=>r.status==='rabboccato')||null;
   const lastIntervention=records.find(r=>r.status==='rabboccato'||r.status==='parziale');
@@ -188,16 +311,30 @@ function waterInfo(id){
   return {...info,level:'green',label:'Regolare'};
 }
 function openMaint(id){return state.maintenances.filter(m=>m.vehicleId===id&&m.status!=='Completata')}
-function checkNotifications(){
+async function checkNotifications(){
   if(!state.settings.notificationsEnabled||!('Notification'in window)||Notification.permission!=='granted')return;
-  let changed=false;
-  for(const v of activeVehicles()){
-    const info=waterInfo(v.id);if(info.suspended||!info.refill)continue;
-    const cycle=info.refill.date;let n=state.notifications[v.id];if(!n||n.cycleDate!==cycle){n={cycleDate:cycle,yellowSent:false,redSent:false};state.notifications[v.id]=n;changed=true}
-    if(info.days>=30&&!n.redSent){new Notification('Rabbocco acqua — '+v.name,{body:`Ultimo rabbocco ${fmtDate(cycle)} (${info.days} giorni). Stato rosso.`});n.redSent=true;n.yellowSent=true;changed=true}
-    else if(info.days>=14&&!n.yellowSent){new Notification('Controllo acqua — '+v.name,{body:`Sono trascorsi ${info.days} giorni dall'ultimo rabbocco (${fmtDate(cycle)}). Stato giallo.`});n.yellowSent=true;changed=true}
-  }
-  if(changed)saveState();
+  await saveArchive(archive=>{
+    if(!archive.settings.notificationsEnabled)return false;
+    let changed=false;
+    for(const v of archive.vehicles.filter(v=>v.active)){
+      const info=waterInfo(v.id,archive);
+      if(info.suspended||!info.refill||info.days<14)continue;
+      const cycle=info.refill.date;
+      const previous=hasOwn(archive.notifications,v.id)?archive.notifications[v.id]:null;
+      const flags=previous?.cycleDate===cycle?previous:{cycleDate:cycle,yellowSent:false,redSent:false};
+      const red=info.days>=30;
+      if(red?flags.redSent:flags.yellowSent)continue;
+      const title=(red?'Rabbocco acqua — ':'Controllo acqua — ')+v.name;
+      const body=red?`Ultimo rabbocco ${fmtDate(cycle)} (${info.days} giorni). Stato rosso.`:
+        `Sono trascorsi ${info.days} giorni dall'ultimo rabbocco (${fmtDate(cycle)}). Stato giallo.`;
+      try{new Notification(title,{body})}catch(e){continue}
+      flags.yellowSent=true;
+      if(red)flags.redSent=true;
+      Object.defineProperty(archive.notifications,v.id,{value:flags,writable:true,configurable:true,enumerable:true});
+      changed=true;
+    }
+    return changed;
+  },{onError:()=>{}});
 }
 
 function setPage(page){
@@ -254,12 +391,12 @@ function vehicleCard(v,info){
   </article>`;
 }
 
-let controlSelections={};
+let controlSelections=Object.create(null);
 let feedbackTimer;
 function openControl(vehicleId=''){
   const vehicles=activeVehicles().filter(v=>!vehicleId||v.id===vehicleId);
   if(!vehicles.length)return;
-  controlSelections={};
+  controlSelections=Object.create(null);
   const dateField=`<div class="date-row"><label for="controlDate">Data</label><input id="controlDate" type="date" value="${todayISO()}" onchange="this.closest('details').querySelector('summary').textContent=this.value?'Data · '+fmtDate(this.value):'Data'"></div>`;
   openModal(`<div class="modalhead">
     <h3>${vehicleId?`Controllo · ${esc(vehicles[0].name)}`:'Controllo multiplo'}</h3>
@@ -292,7 +429,7 @@ function chooseStatus(id,status,button){
   });
   button.form.querySelector('[type=submit]').disabled=false;
 }
-function saveControl(){
+async function saveControl(){
   const dateField=document.getElementById('controlDate');
   const message=document.getElementById('control-message');
   if(!dateField.value){
@@ -307,10 +444,15 @@ function saveControl(){
     id:uid('water'),date:dateField.value,vehicleId:v.id,vehicleName:v.name,
     status:controlSelections[v.id],note:document.getElementById('note-'+v.id).value.trim(),source:'manual'
   }));
-  const updated={...state,waterRecords:[...state.waterRecords,...records]};
-  try{saveState(updated)}
-  catch(e){message.textContent='Salvataggio non riuscito. Riprova.';return}
-  state=updated;
+  const saved=await saveArchive(archive=>{
+    for(const record of records){
+      const vehicle=archive.vehicles.find(v=>v.id===record.vehicleId&&v.active);
+      if(!vehicle)throw new Error('Un mezzo del controllo è stato archiviato o eliminato.');
+      record.vehicleName=vehicle.name;
+    }
+    archive.waterRecords.push(...records);
+  },{onError:error=>{message.textContent=error}});
+  if(!saved)return;
   closeModal();
   renderDashboard();
   const feedback=document.getElementById('save-feedback');
@@ -346,8 +488,35 @@ function historyTable(from,to,vid){
     }).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
 function editWater(id){const r=state.waterRecords.find(x=>x.id===id);if(!r)return;openModal(`<div class="modalhead"><h3>Modifica registrazione</h3><button class="xbtn" onclick="closeModal()">×</button></div><div class="form-grid"><label class="form-field">Mezzo<input value="${esc(getVehicle(r.vehicleId)?.name||r.vehicleName)}" disabled></label><label class="form-field">Data<input id="ew-date" type="date" value="${r.date}"></label><label class="form-field full">Stato<select id="ew-status">${Object.entries(STATUS).map(([k,l])=>`<option value="${k}" ${r.status===k?'selected':''}>${l}</option>`).join('')}</select></label><label class="form-field full">Nota<textarea id="ew-note">${esc(r.note)}</textarea></label></div><div class="modal-actions"><button class="btn danger" onclick="deleteWater('${r.id}')">Elimina</button><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveWaterEdit('${r.id}')">Salva</button></div>`)}
-function saveWaterEdit(id){const r=state.waterRecords.find(x=>x.id===id);r.date=document.getElementById('ew-date').value;r.status=document.getElementById('ew-status').value;r.note=document.getElementById('ew-note').value.trim();saveState();closeModal();renderHistory();renderDashboard()}
-function deleteWater(id){if(!confirm('Eliminare questa registrazione?'))return;state.waterRecords=state.waterRecords.filter(x=>x.id!==id);saveState();closeModal();renderHistory();renderDashboard()}
+function assertRecordUnchanged(current,original){
+  if(JSON.stringify(current)!==JSON.stringify(original)){
+    throw new Error('Questa voce è cambiata in un’altra finestra. Chiudi e riaprila prima di modificarla.');
+  }
+}
+async function saveWaterEdit(id){
+  const original=state.waterRecords.find(r=>r.id===id);
+  const date=document.getElementById('ew-date').value;
+  const status=document.getElementById('ew-status').value;
+  const note=document.getElementById('ew-note').value.trim();
+  if(!await saveArchive(archive=>{
+    const record=archive.waterRecords.find(r=>r.id===id);
+    assertRecordUnchanged(record,original);
+    if(!record)throw new Error('Questa registrazione è stata eliminata.');
+    Object.assign(record,{date,status,note});
+  }))return;
+  closeModal();
+  renderHistory();
+  renderDashboard();
+}
+async function deleteWater(id){
+  if(!confirm('Eliminare questa registrazione?'))return;
+  if(!await saveArchive(archive=>{
+    archive.waterRecords=archive.waterRecords.filter(r=>r.id!==id);
+  }))return;
+  closeModal();
+  renderHistory();
+  renderDashboard();
+}
 function exportWaterCSV(){const rows=[['Data','Mezzo','Stato','Nota']];state.waterRecords.slice().sort((a,b)=>a.date.localeCompare(b.date)).forEach(r=>rows.push([r.date,getVehicle(r.vehicleId)?.name||r.vehicleName,STATUS[r.status],r.note||'']));downloadText('storico-rabbocchi.csv',rows.map(row=>row.map(csvCell).join(';')).join('\n'),'text/csv;charset=utf-8')}
 const csvCell=s=>'"'+String(s??'').replace(/"/g,'""')+'"';
 
@@ -367,14 +536,66 @@ function sortMaint(a,b){const pr={Urgente:0,Alta:1,Normale:2,Bassa:3};return pr[
 function maintItem(m){const v=getVehicle(m.vehicleId);const overdue=m.status!=='Completata'&&m.dueDate&&m.dueDate<todayISO();const vehicleName=v?.name||m.vehicleName||'Mezzo non specificato';return `<div class="item"><div class="item-main"><div class="item-title">${esc(vehicleName)} — ${esc(m.title)}</div><div class="item-sub">${esc(m.type)} · Inserita ${fmtDate(m.dateCreated)}${m.dueDate?` · Scadenza ${fmtDate(m.dueDate)}${overdue?' <span class="danger-text">SCADUTA</span>':''}`:''}${m.completedAt?` · Completata ${fmtDate(m.completedAt)}`:''}</div><div><span class="tag priority-color" data-priority="${esc(m.priority)}">${esc(m.priority)}</span><span class="tag ${m.status==='Completata'?'done':m.status==='In corso'?'progress':''}">${esc(m.status)}</span></div>${m.notes?`<div class="item-sub">${esc(m.notes)}</div>`:''}</div><div class="item-actions">${m.status==='Da fare'?`<button class="btn secondary small" onclick="setMaintStatus('${m.id}','In corso')">In corso</button>`:''}${m.status!=='Completata'?`<button class="btn secondary small" onclick="setMaintStatus('${m.id}','Completata')">Completa</button>`:`<button class="btn secondary small" onclick="setMaintStatus('${m.id}','Da fare')">Riapri</button>`}<button class="btn secondary small" onclick="openMaintenanceForm('${m.id}')">Modifica</button><button class="btn danger small" onclick="deleteMaintenance('${m.id}')">Elimina</button></div></div>`}
 function eventItem(e){const details=e.details?Object.entries(e.details).map(([k,v])=>`${esc(k)}: ${esc(v)}`).join(' · '):'';return `<div class="item event"><div class="item-main"><div class="item-title">${fmtDate(e.date)} — ${esc(e.type)}</div><div class="item-sub">${esc(e.description)}${details?'<br>'+details:''}${e.unassigned?'<br><b>Non assegnato a un mezzo</b>':''}</div></div>${e.unassigned?`<div class="item-actions"><button class="btn secondary small" onclick="assignHistoricalEvent('${e.id}')">Assegna a un mezzo</button></div>`:''}</div>`}
 function openMaintenanceForm(id='',prefillVehicleId=''){const m=id?state.maintenances.find(x=>x.id===id):null;const selectedVehicle=m?.vehicleId||prefillVehicleId||'';openModal(`<div class="modalhead"><h3>${m?'Modifica':'Nuova'} manutenzione</h3><button class="xbtn" onclick="closeModal()">×</button></div><div class="form-grid"><label class="form-field">Mezzo<select id="mf-vehicle">${allVehicles().filter(v=>v.active||m?.vehicleId===v.id).map(v=>`<option value="${v.id}" ${selectedVehicle===v.id?'selected':''}>${esc(v.name)}${v.active?'':' (archiviato)'}</option>`).join('')}</select></label><label class="form-field">Tipo<select id="mf-type">${TYPES.map(t=>`<option ${m?.type===t?'selected':''}>${t}</option>`).join('')}</select></label><label class="form-field full">Titolo / descrizione breve<input id="mf-title" value="${esc(m?.title||'')}" placeholder="Es. Controllare usura gomme"></label><label class="form-field">Data inserimento<input id="mf-created" type="date" value="${m?.dateCreated||todayISO()}"></label><label class="form-field">Scadenza (facoltativa)<input id="mf-due" type="date" value="${m?.dueDate||''}"></label><label class="form-field">Priorità<select id="mf-priority" class="priority-color" data-priority="${esc(m?.priority||PRIORITIES[0])}" onchange="this.dataset.priority=this.value">${PRIORITIES.map(p=>`<option ${m?.priority===p?'selected':''}>${p}</option>`).join('')}</select></label><label class="form-field">Stato<select id="mf-status">${MSTATUSES.map(s=>`<option ${m?.status===s?'selected':''}>${s}</option>`).join('')}</select></label><label class="form-field full">Note<textarea id="mf-notes">${esc(m?.notes||'')}</textarea></label></div><div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveMaintenance('${id}')">Salva</button></div>`)}
-function saveMaintenance(id){const vehicleId=document.getElementById('mf-vehicle').value,title=document.getElementById('mf-title').value.trim();if(!vehicleId||!title){alert('Mezzo e titolo sono obbligatori.');return}const status=document.getElementById('mf-status').value;const obj={id:id||uid('mnt'),vehicleId,vehicleName:getVehicle(vehicleId)?.name||'',type:document.getElementById('mf-type').value,title,dateCreated:document.getElementById('mf-created').value||todayISO(),dueDate:document.getElementById('mf-due').value,priority:document.getElementById('mf-priority').value,status,notes:document.getElementById('mf-notes').value.trim(),completedAt:status==='Completata'?(id?state.maintenances.find(x=>x.id===id)?.completedAt||todayISO():todayISO()):'',source:id?(state.maintenances.find(x=>x.id===id)?.source||'manual'):'manual'};if(id){const i=state.maintenances.findIndex(x=>x.id===id);state.maintenances[i]=obj}else state.maintenances.push(obj);saveState();closeModal();renderMaintenance();renderDashboard()}
-function setMaintStatus(id,status){const m=state.maintenances.find(x=>x.id===id);m.status=status;m.completedAt=status==='Completata'?todayISO():'';saveState();renderMaintenance();renderDashboard()}
-function deleteMaintenance(id){if(!confirm('Eliminare questa voce di manutenzione?'))return;state.maintenances=state.maintenances.filter(x=>x.id!==id);saveState();renderMaintenance();renderDashboard()}
+async function saveMaintenance(id){
+  const original=id?state.maintenances.find(m=>m.id===id):null;
+  const value=field=>document.getElementById('mf-'+field).value;
+  const vehicleId=value('vehicle'),title=value('title').trim();
+  if(!vehicleId||!title){alert('Mezzo e titolo sono obbligatori.');return}
+  const fields={vehicleId,title,type:value('type'),dateCreated:value('created')||todayISO(),
+    dueDate:value('due'),priority:value('priority'),status:value('status'),notes:value('notes').trim()};
+  if(!await saveArchive(archive=>{
+    const vehicle=archive.vehicles.find(v=>v.id===vehicleId);
+    const previous=id?archive.maintenances.find(m=>m.id===id):null;
+    if(id){
+      assertRecordUnchanged(previous,original);
+      if(!previous)throw new Error('Questa manutenzione è stata eliminata.');
+    }
+    if(!vehicle||(!vehicle.active&&previous?.vehicleId!==vehicleId))throw new Error('Il mezzo selezionato non è disponibile.');
+    const record={...fields,id:id||uid('mnt'),vehicleName:vehicle.name,
+      completedAt:fields.status==='Completata'?(previous?.completedAt||todayISO()):'',
+      source:previous?.source||'manual'};
+    if(previous)Object.assign(previous,record);
+    else archive.maintenances.push(record);
+  }))return;
+  closeModal();
+  renderMaintenance();
+  renderDashboard();
+}
+async function setMaintStatus(id,status){
+  if(!await saveArchive(archive=>{
+    const record=archive.maintenances.find(m=>m.id===id);
+    if(!record)throw new Error('Questa manutenzione è stata eliminata.');
+    record.status=status;
+    record.completedAt=status==='Completata'?(record.completedAt||todayISO()):'';
+  }))return;
+  renderMaintenance();
+  renderDashboard();
+}
+async function deleteMaintenance(id){
+  if(!confirm('Eliminare questa voce di manutenzione?'))return;
+  if(!await saveArchive(archive=>{
+    archive.maintenances=archive.maintenances.filter(m=>m.id!==id);
+  }))return;
+  renderMaintenance();
+  renderDashboard();
+}
 function assignHistoricalEvent(id){const e=state.historicalEvents.find(x=>x.id===id);openModal(`<div class="modalhead"><h3>Assegna evento storico</h3><button class="xbtn" onclick="closeModal()">×</button></div><p>${esc(e.description)}</p><div class="form-grid"><label class="form-field full">Mezzo<select id="ae-vehicle">${activeVehicles().map(v=>`<option value="${v.id}">${esc(v.name)}</option>`).join('')}</select></label></div><div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="confirmAssignEvent('${id}')">Assegna</button></div>`)}
-function confirmAssignEvent(id){const e=state.historicalEvents.find(x=>x.id===id),vehicleId=document.getElementById('ae-vehicle').value;e.assignedVehicleId=vehicleId;e.unassigned=false;e.description+=' — assegnato manualmente a '+getVehicle(vehicleId).name;saveState();closeModal();renderMaintenance()}
+async function confirmAssignEvent(id){
+  const vehicleId=document.getElementById('ae-vehicle').value;
+  if(!await saveArchive(archive=>{
+    const event=archive.historicalEvents.find(e=>e.id===id&&e.unassigned);
+    const vehicle=archive.vehicles.find(v=>v.id===vehicleId&&v.active);
+    if(!event||!vehicle)throw new Error('Seleziona un mezzo attivo per assegnare l’evento.');
+    event.assignedVehicleId=vehicleId;
+    event.unassigned=false;
+    event.description+=' — assegnato manualmente a '+vehicle.name;
+  }))return;
+  closeModal();
+  renderMaintenance();
+}
 
-function historicalVehicleReference(v){
-  return state.historicalEvents.some(e=>e.assignedVehicleId===v.id||[v.name,...(v.previousNames||[])].some(name=>Object.prototype.hasOwnProperty.call(e.details||{},name)));
+function historicalVehicleReference(v,archive=state){
+  return archive.historicalEvents.some(e=>e.assignedVehicleId===v.id||[v.name,...(v.previousNames||[])].some(name=>hasOwn(e.details||{},name)));
 }
 function renderVehicles(){
   const el=document.getElementById('vehicles');
@@ -402,7 +623,15 @@ function renderVehicles(){
       </article>`;
     }).join('')}</div>`;
 }
-function addVehiclePrompt(){const name=prompt('Nome del nuovo mezzo:');if(!name?.trim())return;state.vehicles.push({id:uid('vehicle'),name:name.trim(),active:true,sort:Math.max(0,...state.vehicles.map(v=>v.sort||0))+1});saveState();renderVehicles();renderDashboard()}
+async function addVehiclePrompt(){
+  const name=prompt('Nome del nuovo mezzo:')?.trim();
+  if(!name)return;
+  if(!await saveArchive(archive=>{
+    archive.vehicles.push({id:uid('vehicle'),name,active:true,sort:Math.max(0,...archive.vehicles.map(v=>v.sort||0))+1});
+  }))return;
+  renderVehicles();
+  renderDashboard();
+}
 function renameVehicle(id){
   const v=getVehicle(id);if(!v)return;
   openModal(`<div class="modalhead"><h3>Rinomina mezzo</h3><button class="xbtn" onclick="closeModal()">×</button></div>
@@ -411,52 +640,124 @@ function renameVehicle(id){
     <div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveVehicleRename('${id}')">Rinomina</button></div>`);
   setTimeout(()=>{const input=document.getElementById('rv-name');if(input){input.focus();input.select();}},50);
 }
-function saveVehicleRename(id){
-  const v=getVehicle(id);if(!v)return;
-  const input=document.getElementById('rv-name');
-  const newName=(input?.value||'').trim();
-  const oldName=v.name;
+async function saveVehicleRename(id){
+  const original=getVehicle(id);
+  const newName=document.getElementById('rv-name')?.value.trim();
   if(!newName){alert('Inserisci un nome per il mezzo.');return}
-  if(newName===oldName){closeModal();return}
-  const duplicate=state.vehicles.some(x=>x.id!==id&&x.name.trim().toLocaleLowerCase('it')===newName.toLocaleLowerCase('it'));
-  if(duplicate){alert('Esiste già un mezzo con questo nome.');return}
-
-  if(!Array.isArray(v.previousNames))v.previousNames=[];
-  if(oldName&&!v.previousNames.includes(oldName))v.previousNames.push(oldName);
-  v.name=newName;
-
-  // Sincronizza le copie del nome, mantenendo l'ID del mezzo come riferimento reale.
-  state.waterRecords.filter(r=>r.vehicleId===id).forEach(r=>r.vehicleName=newName);
-  state.maintenances.filter(m=>m.vehicleId===id).forEach(m=>m.vehicleName=newName);
-
-  // Aggiorna anche i riferimenti testuali degli eventi storici.
-  state.historicalEvents.forEach(e=>{
-    if(e.details&&Object.prototype.hasOwnProperty.call(e.details,oldName)){
-      const updated={};
-      Object.entries(e.details).forEach(([k,val])=>updated[k===oldName?newName:k]=val);
-      e.details=updated;
+  if(!await saveArchive(archive=>{
+    const vehicle=archive.vehicles.find(v=>v.id===id);
+    if(!vehicle)throw new Error('Il mezzo è stato eliminato.');
+    assertRecordUnchanged(vehicle,original);
+    const oldName=vehicle.name;
+    if(newName===oldName)return false;
+    const duplicate=archive.vehicles.some(v=>v.id!==id&&v.name.trim().toLocaleLowerCase('it')===newName.toLocaleLowerCase('it'));
+    if(duplicate)throw new Error('Esiste già un mezzo con questo nome.');
+    if(!vehicle.previousNames)vehicle.previousNames=[];
+    if(!vehicle.previousNames.includes(oldName))vehicle.previousNames.push(oldName);
+    vehicle.name=newName;
+    for(const record of [...archive.waterRecords,...archive.maintenances]){
+      if(record.vehicleId===id)record.vehicleName=newName;
     }
-    if(e.assignedVehicleId===id&&typeof e.description==='string'){
-      e.description=e.description.replace(' — assegnato manualmente a '+oldName,' — assegnato manualmente a '+newName);
+    for(const event of archive.historicalEvents){
+      if(event.details&&hasOwn(event.details,oldName)&&!hasOwn(event.details,newName)){
+        event.details=Object.fromEntries(Object.entries(event.details).map(([name,value])=>[name===oldName?newName:name,value]));
+      }
+      if(event.assignedVehicleId===id){
+        event.description=event.description.replace(' — assegnato manualmente a '+oldName,' — assegnato manualmente a '+newName);
+      }
     }
-  });
-
-  saveState();
+  }))return;
   closeModal();
-  const active=document.querySelector('.section.active')?.id||'vehicles';
-  renderPage(active);
+  renderPage(document.querySelector('.section.active')?.id||'vehicles');
 }
-function toggleVehicle(id){const v=getVehicle(id);v.active=!v.active;v.archivedAt=v.active?'':todayISO();saveState();renderVehicles();renderDashboard()}
-function deleteVehicle(id){const vehicle=getVehicle(id);if(!vehicle)return;const has=state.waterRecords.some(r=>r.vehicleId===id)||state.maintenances.some(m=>m.vehicleId===id)||historicalVehicleReference(vehicle);if(has){alert('Questo mezzo ha uno storico e non può essere eliminato. Puoi archiviarlo.');return}if(!confirm('Eliminare definitivamente il mezzo?'))return;state.vehicles=state.vehicles.filter(v=>v.id!==id);saveState();renderVehicles();renderDashboard()}
+async function toggleVehicle(id){
+  const active=getVehicle(id)?.active;
+  if(!await saveArchive(archive=>{
+    const vehicle=archive.vehicles.find(v=>v.id===id);
+    if(!vehicle)throw new Error('Il mezzo è stato eliminato.');
+    vehicle.active=!active;
+    vehicle.archivedAt=vehicle.active?'':todayISO();
+  }))return;
+  renderVehicles();
+  renderDashboard();
+}
+function vehicleHasHistory(vehicle,archive){
+  return archive.waterRecords.some(r=>r.vehicleId===vehicle.id)||
+    archive.maintenances.some(m=>m.vehicleId===vehicle.id)||historicalVehicleReference(vehicle,archive);
+}
+async function deleteVehicle(id){
+  const vehicle=getVehicle(id);
+  if(!vehicle)return;
+  const error='Questo mezzo ha uno storico. Puoi archiviarlo.';
+  if(vehicleHasHistory(vehicle,state)){alert(error);return}
+  if(!confirm('Eliminare definitivamente il mezzo?'))return;
+  if(!await saveArchive(archive=>{
+    const current=archive.vehicles.find(v=>v.id===id);
+    if(!current)return false;
+    if(vehicleHasHistory(current,archive))throw new Error(error);
+    archive.vehicles=archive.vehicles.filter(v=>v.id!==id);
+  }))return;
+  renderVehicles();
+  renderDashboard();
+}
 function openVehicleDetail(id){const v=getVehicle(id);const info=waterInfo(id),recent=vehicleWater(id).slice(0,6),open=openMaint(id),done=state.maintenances.filter(m=>m.vehicleId===id&&m.status==='Completata').sort((a,b)=>(b.completedAt||'').localeCompare(a.completedAt||'')).slice(0,5);openModal(`<div class="modalhead"><h3>${esc(v.name)}</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div><div class="vehicle-detail-hero ${v.active?'':'archived'}">${vehiclePhoto(v,'vehicle-hero-img')}${v.active?'':'<span class="vehicle-archive-overlay">Archiviato</span>'}</div><div class="notice"><div class="vtop"><strong>Acqua</strong><span class="status-pill ${info.level}">${esc(info.label)}</span></div>${waterSummary(info)}</div><div class="vehicle-detail-section-head"><h3>Manutenzioni aperte</h3>${v.active?`<button class="btn primary small" onclick="openMaintenanceForm('','${id}')">+ Nuova</button>`:''}</div>${open.length?`<div class="list">${open.map(maintItem).join('')}</div>`:'<div class="empty">Nessuna manutenzione aperta.</div>'}<div class="vehicle-detail-section-head"><h3>Controlli recenti</h3></div>${recent.length?`<div class="list">${recent.map(r=>`<div class="item"><div class="item-main"><div class="item-title">${fmtDate(r.date)} — ${r.status==='parziale'?'<span class="status-pill partial">Parziale</span>':esc(STATUS[r.status])}</div>${r.note?`<div class="item-sub">${esc(r.note)}</div>`:''}</div></div>`).join('')}</div>`:'<div class="empty">Nessun controllo.</div>'}<div class="vehicle-detail-section-head"><h3>Manutenzioni completate</h3></div>${done.length?`<div class="list">${done.map(maintItem).join('')}</div>`:'<div class="empty">Nessuna manutenzione completata.</div>'}`)}
 
-function renderSettings(){const el=document.getElementById('settings');const notif=('Notification'in window)?Notification.permission:'non supportate';el.innerHTML=`<div class="section-head"><h2>Impostazioni</h2></div><div class="split"><div class="card"><h3 style="margin-top:0">Avvisi acqua</h3><div class="meta"><div><b>Giallo:</b> dal 14° giorno</div><div><b>Rosso:</b> dal 30° giorno</div><div><b>Notifiche dispositivo:</b> ${esc(notif)}</div><div>Le notifiche vengono controllate all'apertura/riattivazione e mentre l'app è aperta. Gli stati colorati restano sempre visibili.</div></div><button class="btn primary" style="margin-top:12px" onclick="enableNotifications()">Attiva notifiche</button></div><div class="card"><h3 style="margin-top:0">Backup dati</h3><div class="meta">I dati sono salvati su questo dispositivo. Il ripristino li sostituisce.</div><div class="footer-actions" style="margin-top:12px"><button class="btn secondary" onclick="backupJSON()">Esporta backup</button><button class="btn secondary" onclick="document.getElementById('restoreFile').click()">Ripristina backup</button><input id="restoreFile" type="file" accept="application/json,.json" hidden onchange="restoreJSON(this.files[0])"></div></div></div><div class="card" style="margin-top:14px"><h3 style="margin-top:0">Informazioni dati</h3><div class="meta">Versione dati: ${state.dataVersion} · Registrazioni acqua: ${state.waterRecords.length} · Mezzi: ${state.vehicles.length} · Manutenzioni: ${state.maintenances.length}</div></div>`}
-async function enableNotifications(){if(!('Notification'in window)){alert('Le notifiche non sono supportate da questo browser.');return}const p=await Notification.requestPermission();state.settings.notificationsEnabled=p==='granted';saveState();if(p==='granted'){checkNotifications();alert('Notifiche attivate.')}else alert('Permesso notifiche non concesso.');renderSettings()}
-function backupJSON(){downloadText(`rabbocchi-muletti-backup-${todayISO()}.json`,JSON.stringify(state,null,2),'application/json')}
-function restoreJSON(file){if(!file)return;if(!confirm('Il ripristino sostituirà i dati attuali. Continuare?'))return;const reader=new FileReader();reader.onload=()=>{try{const obj=JSON.parse(reader.result);if(!obj.vehicles||!obj.waterRecords)throw new Error();state=migrateState(obj);saveState();alert('Backup ripristinato.');renderPage(document.querySelector('.section.active').id)}catch(e){alert('File di backup non valido.')}};reader.readAsText(file)}
+function renderSettings(){const el=document.getElementById('settings');const notif=('Notification'in window)?Notification.permission:'non supportate';el.innerHTML=`<div class="section-head"><h2>Impostazioni</h2></div><div class="split"><div class="card"><h3 style="margin-top:0">Avvisi acqua</h3><div class="meta"><div><b>Giallo:</b> dal 14° giorno</div><div><b>Rosso:</b> dal 30° giorno</div><div><b>Notifiche dispositivo:</b> ${esc(notif)}</div><div>Le notifiche vengono controllate all'apertura/riattivazione e mentre l'app è aperta. Gli stati colorati restano sempre visibili.</div></div><button class="btn primary" style="margin-top:12px" onclick="enableNotifications()">Attiva notifiche</button></div><div class="card"><h3 style="margin-top:0">Backup dati</h3><div class="meta">I dati sono salvati su questo dispositivo. Il ripristino li sostituisce.</div><div class="footer-actions" style="margin-top:12px"><button class="btn secondary" onclick="backupJSON()">${archiveUnreadable?'Scarica archivio originale':'Esporta backup'}</button>${hasRecoveryCopy()?'<button class="btn secondary" onclick="exportRecoveryCopy()">Scarica copia di recupero</button>':''}<button class="btn secondary" onclick="document.getElementById('restoreFile').click()">Ripristina backup</button><input id="restoreFile" type="file" accept="application/json,.json" hidden onchange="restoreJSON(this.files[0])"></div></div></div><div class="card" style="margin-top:14px"><h3 style="margin-top:0">Informazioni dati</h3><div class="meta">Versione dati: ${state.dataVersion} · Registrazioni acqua: ${state.waterRecords.length} · Mezzi: ${state.vehicles.length} · Manutenzioni: ${state.maintenances.length}</div></div>`}
+async function enableNotifications(){
+  if(!('Notification'in window)){alert('Le notifiche non sono supportate da questo browser.');return}
+  const permission=await Notification.requestPermission();
+  if(!await saveArchive(archive=>{archive.settings.notificationsEnabled=permission==='granted'}))return;
+  if(permission==='granted'){checkNotifications();alert('Notifiche attivate.')}
+  else alert('Permesso notifiche non concesso.');
+  renderSettings();
+}
+function backupJSON(){
+  try{
+    const raw=localStorage.getItem(STORAGE_KEY);
+    if(raw!==null&&archiveUnreadable){
+      downloadText(`rabbocchi-archivio-originale-${todayISO()}.json`,raw,'application/json');
+      return;
+    }
+    const archive=raw===null?state:readArchive(raw);
+    downloadText(`rabbocchi-muletti-backup-${todayISO()}.json`,JSON.stringify(archive,null,2),'application/json');
+  }catch(e){alert('Impossibile leggere l’archivio locale.')}
+}
+function hasRecoveryCopy(){
+  try{return localStorage.getItem(RECOVERY_KEY)!==null}catch(e){return false}
+}
+function exportRecoveryCopy(){
+  try{
+    const raw=localStorage.getItem(RECOVERY_KEY);
+    if(raw!==null)downloadText(`rabbocchi-archivio-originale-${todayISO()}.json`,raw,'application/json');
+  }catch(e){alert('Impossibile leggere la copia di recupero.')}
+}
+async function restoreJSON(file){
+  const input=document.getElementById('restoreFile');
+  if(input)input.value='';
+  if(!file)return;
+  let previous,archive;
+  try{archive=readArchive(await file.text(),{requireVersion:true})}
+  catch(e){alert('Backup non valido o di una versione non supportata.');return}
+  try{previous=localStorage.getItem(STORAGE_KEY)}
+  catch(e){alert('Impossibile leggere l’archivio locale.');return}
+  if(!confirm('Il ripristino sostituirà i dati attuali. Continuare?'))return;
+  if(!await saveArchive(null,{restore:{previous,archive}}))return;
+  renderPage(document.querySelector('.section.active').id);
+  alert('Backup ripristinato.');
+}
 function downloadText(name,text,type){const blob=new Blob([text],{type});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 function openModal(html){document.getElementById('modalContent').innerHTML=html;document.getElementById('modal').classList.add('open');document.getElementById('modal').setAttribute('aria-hidden','false')}
-function closeModal(){document.getElementById('modal').classList.remove('open');document.getElementById('modal').setAttribute('aria-hidden','true')}
+let archiveChangedWhileModalOpen=false;
+function closeModal(){
+  const modal=document.getElementById('modal');
+  modal.classList.remove('open');
+  modal.setAttribute('aria-hidden','true');
+  if(archiveChangedWhileModalOpen){
+    archiveChangedWhileModalOpen=false;
+    refreshArchive();
+    renderPage(document.querySelector('.section.active').id);
+  }
+}
 document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal()});
 
 
@@ -464,6 +765,15 @@ renderDashboard();
 checkNotifications();
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkNotifications()});
 setInterval(checkNotifications,60*60*1000);
+window.addEventListener('storage',event=>{
+  if(event.storageArea!==localStorage||(event.key!==STORAGE_KEY&&event.key!==null))return;
+  if(document.getElementById('modal').classList.contains('open')){
+    archiveChangedWhileModalOpen=true;
+    return;
+  }
+  refreshArchive();
+  renderPage(document.querySelector('.section.active').id);
+});
 if('serviceWorker'in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('service-worker.js').catch(()=>{}))}
 </script>
 </body>
