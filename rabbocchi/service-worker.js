@@ -1,4 +1,13 @@
-const CACHE_NAME = 'rabbocchi-v8-protezione-archivio';
+const CACHE_PREFIX = `rabbocchi:${self.registration.scope}:`;
+const CACHE_NAME = CACHE_PREFIX + 'v9';
+const LEGACY_CACHES = new Set([
+  'rabbocchi-v3-linde-image',
+  'rabbocchi-v4-controlli',
+  'rabbocchi-v5-parziale',
+  'rabbocchi-v6-priorita',
+  'rabbocchi-v7-ultimo-rabbocco',
+  'rabbocchi-v8-protezione-archivio'
+]);
 
 const ASSETS = [
   './',
@@ -27,7 +36,9 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    const previousVersions = keys.filter(key => key.startsWith('rabbocchi-') && key !== CACHE_NAME);
+    const previousVersions = keys.filter(key =>
+      key !== CACHE_NAME && (key.startsWith(CACHE_PREFIX) || LEGACY_CACHES.has(key))
+    );
     await Promise.all(previousVersions.map(key => caches.delete(key)));
     await self.clients.claim();
   })());
@@ -37,21 +48,27 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET' || !event.request.url.startsWith(self.registration.scope)) return;
 
   event.respondWith((async () => {
+    let response, networkError;
+    const navigation = event.request.mode === 'navigate';
     try {
-      const response = await fetch(event.request);
-      if (response && response.ok) {
+      response = await fetch(event.request);
+      if (response.ok) {
         const cache = await caches.open(CACHE_NAME);
         cache.put(event.request, response.clone()).catch(() => {});
       }
-      return response;
+      if (!navigation || response.status < 500) return response;
     } catch (e) {
-      const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(event.request);
-      if (cached) return cached;
-      if (event.request.mode === 'navigate') {
-        return (await cache.match('./index.html')) || (await cache.match('./'));
-      }
-      throw e;
+      networkError = e;
     }
+
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(event.request);
+    if (cached) return cached;
+    if (navigation) {
+      const fallback = (await cache.match('./index.html')) || (await cache.match('./'));
+      if (fallback) return fallback;
+    }
+    if (response) return response;
+    throw networkError;
   })());
 });

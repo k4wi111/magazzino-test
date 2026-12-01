@@ -16,7 +16,7 @@
   <link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png" />
   <title>Rabbocchi Acqua Muletti</title>
   <style>
-    :root{--bg:#f4f7fb;--card:#fff;--text:#0f172a;--muted:#64748b;--line:#dbe2ea;--brand:#0f172a;--green:#15803d;--green-bg:#dcfce7;--yellow:#a16207;--yellow-bg:#fef3c7;--red:#b91c1c;--red-bg:#fee2e2;--gray:#475569;--gray-bg:#e2e8f0;--blue:#1d4ed8;--blue-bg:#dbeafe;--orange:#c2410c;--orange-bg:#ffedd5;--purple:#7e22ce;--purple-bg:#f3e8ff;--shadow:0 8px 24px rgba(15,23,42,.08)}
+    :root{--bg:#f4f7fb;--card:#fff;--text:#0f172a;--muted:#64748b;--line:#dbe2ea;--brand:#0f172a;--green:#15803d;--green-bg:#dcfce7;--yellow:#854d0e;--yellow-bg:#fef3c7;--red:#b91c1c;--red-bg:#fee2e2;--gray:#475569;--gray-bg:#e2e8f0;--blue:#1d4ed8;--blue-bg:#dbeafe;--orange:#c2410c;--orange-bg:#ffedd5;--purple:#7e22ce;--purple-bg:#f3e8ff;--shadow:0 8px 24px rgba(15,23,42,.08)}
     *{box-sizing:border-box} html{background:var(--bg)} body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--text)} button,input,select,textarea{font:inherit} button{cursor:pointer}
     header{position:sticky;top:0;z-index:30;background:rgba(15,23,42,.97);color:#fff;padding:calc(12px + env(safe-area-inset-top)) 16px 12px;box-shadow:0 2px 16px rgba(15,23,42,.22)}
     .head{max-width:1180px;margin:auto;display:flex;align-items:center;gap:12px;justify-content:space-between}.title{font-size:19px;font-weight:800;line-height:1.15}
@@ -95,7 +95,7 @@
   <section id="settings" class="section"></section>
 </main>
 <div id="save-feedback" class="save-feedback" role="status"></div>
-<div id="modal" class="modal" aria-hidden="true"><div class="modalbox"><div id="modalContent"></div></div></div>
+<div id="modal" class="modal" aria-hidden="true"><div class="modalbox" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div id="modalContent"></div></div></div>
 <script>
 'use strict';
 const STORAGE_KEY='rabbocchiMuletti_state_v2';
@@ -163,6 +163,8 @@ function dateValue(value){
   return Number.isFinite(timestamp)&&new Date(timestamp).toISOString().slice(0,10)===value;
 }
 const optionalDate=value=>value==null||value===''||dateValue(value);
+const validWaterDate=value=>dateValue(value)&&value<=todayISO();
+const waterDateError='Inserisci una data valida, uguale o precedente a oggi.';
 
 function validateList(list,entryIsValid){
   if(!Array.isArray(list))throw new Error('Elenco mancante.');
@@ -210,6 +212,8 @@ function validateArchive(archive){
   validateList(archive.historicalEvents,e=>
     dateValue(e.date)&&typeof e.type==='string'&&typeof e.description==='string'&&
     (e.details==null||isRecord(e.details))&&
+    (e.detailVehicleIds==null||(isRecord(e.detailVehicleIds)&&
+      Object.entries(e.detailVehicleIds).every(([name,id])=>hasOwn(e.details||{},name)&&(id===null||vehicles.has(id)))))&&
     (e.assignedVehicleId==null||e.assignedVehicleId===''||vehicles.has(e.assignedVehicleId))
   );
   if(!isRecord(archive.notifications)||!Object.values(archive.notifications).every(isRecord)||
@@ -260,9 +264,9 @@ function withArchiveLock(work){
 }
 
 let savingArchive=false;
-async function saveArchive(update,{onError=alert,restore=null}={}){
+async function saveArchive(update,{onError=alert,restore=null,background=false}={}){
   if(savingArchive)return false;
-  savingArchive=true;
+  if(!background)savingArchive=true;
   try{
     await withArchiveLock(()=>{
       const raw=localStorage.getItem(STORAGE_KEY);
@@ -288,14 +292,15 @@ async function saveArchive(update,{onError=alert,restore=null}={}){
   }catch(e){
     onError(e instanceof Error&&e.name==='Error'?e.message:'Salvataggio non riuscito. Riprova.');
     return false;
-  }finally{savingArchive=false}
+  }finally{if(!background)savingArchive=false}
 }
 const getVehicle=id=>state.vehicles.find(v=>v.id===id);
 const activeVehicles=()=>state.vehicles.filter(v=>v.active).sort((a,b)=>(a.sort??999)-(b.sort??999));
 const allVehicles=()=>[...state.vehicles].sort((a,b)=>(a.sort??999)-(b.sort??999));
 const vehicleWater=(id,archive=state)=>archive.waterRecords.filter(r=>r.vehicleId===id).reverse().sort((a,b)=>b.date.localeCompare(a.date));
 function waterInfo(id,archive=state){
-  const records=vehicleWater(id,archive);
+  const today=todayISO();
+  const records=vehicleWater(id,archive).filter(r=>r.date&&r.date<=today);
   const latest=records[0]||null;
   const refill=records.find(r=>r.status==='rabboccato')||null;
   const lastIntervention=records.find(r=>r.status==='rabboccato'||r.status==='parziale');
@@ -334,7 +339,7 @@ async function checkNotifications(){
       changed=true;
     }
     return changed;
-  },{onError:()=>{}});
+  },{onError:()=>{},background:true});
 }
 
 function setPage(page){
@@ -362,16 +367,19 @@ function renderDashboard(){
     ${vehicles.length?`<div class="grid">${vehicles.map(({v,info})=>vehicleCard(v,info)).join('')}</div>`:'<div class="empty">Nessun mezzo attivo.</div>'}`;
 }
 
+function formatRefillAge(days){
+  return days===0?'Oggi':days===1?'1 giorno fa':`${days} giorni fa`;
+}
 function waterSummary(info){
   const last=info.lastIntervention;
   if(!last)return '<div class="water-meta">Ultimo rabbocco: —</div>';
   const days=info.partial?daysBetween(last.date):info.days;
-  const age=days===0?'Oggi':days===1?'1 giorno fa':days>1?`${days} giorni fa`:'';
+  const age=formatRefillAge(days);
   return `<div class="vehicle-info water-meta">
     <div>Ultimo rabbocco: <strong>${fmtDate(last.date)}${age?' · '+age:''}</strong>
       ${info.partial && info.level!=='partial'?'<span class="status-pill partial">Parziale</span>':''}
     </div>
-    ${info.partial && info.refill?`<div>Ultimo completo: ${fmtDate(info.refill.date)}</div>`:''}
+    ${info.partial && info.refill?`<div>Ultimo completo: ${fmtDate(info.refill.date)} · ${formatRefillAge(info.days)}</div>`:''}
   </div>`;
 }
 
@@ -397,7 +405,7 @@ function openControl(vehicleId=''){
   const vehicles=activeVehicles().filter(v=>!vehicleId||v.id===vehicleId);
   if(!vehicles.length)return;
   controlSelections=Object.create(null);
-  const dateField=`<div class="date-row"><label for="controlDate">Data</label><input id="controlDate" type="date" value="${todayISO()}" onchange="this.closest('details').querySelector('summary').textContent=this.value?'Data · '+fmtDate(this.value):'Data'"></div>`;
+  const dateField=`<div class="date-row"><label for="controlDate">Data</label><input id="controlDate" type="date" max="${todayISO()}" value="${todayISO()}" onchange="this.closest('details').querySelector('summary').textContent=this.value?'Data · '+fmtDate(this.value):'Data'"></div>`;
   openModal(`<div class="modalhead">
     <h3>${vehicleId?`Controllo · ${esc(vehicles[0].name)}`:'Controllo multiplo'}</h3>
     <button class="xbtn" type="button" aria-label="Chiudi" onclick="closeModal()">×</button>
@@ -432,9 +440,9 @@ function chooseStatus(id,status,button){
 async function saveControl(){
   const dateField=document.getElementById('controlDate');
   const message=document.getElementById('control-message');
-  if(!dateField.value){
+  if(!validWaterDate(dateField.value)){
     dateField.closest('details').open=true;
-    message.textContent='Inserisci la data.';
+    message.textContent=waterDateError;
     dateField.focus();
     return;
   }
@@ -462,11 +470,22 @@ async function saveControl(){
   checkNotifications();
 }
 function renderHistory(){
-  const el=document.getElementById('history');const from=document.getElementById('hf')?.value||'',to=document.getElementById('ht')?.value||'',vid=document.getElementById('hv')?.value||'all';
+  const el=document.getElementById('history');
+  const {from,to,vehicleId:vid}=waterHistoryFilters();
   el.innerHTML=`<div class="section-head"><h2>Storico acqua</h2><div class="footer-actions"><button class="btn secondary" onclick="exportWaterCSV()">Esporta CSV</button><button class="btn secondary" onclick="window.print()">Stampa / PDF</button></div></div><div class="filterbar"><label class="filter">Dal<input id="hf" type="date" value="${from}" onchange="renderHistory()"></label><label class="filter">Al<input id="ht" type="date" value="${to}" onchange="renderHistory()"></label><label class="filter">Mezzo<select id="hv" onchange="renderHistory()"><option value="all">Tutti</option>${allVehicles().map(v=>`<option value="${v.id}" ${vid===v.id?'selected':''}>${esc(v.name)}${v.active?'':' (archiviato)'}</option>`).join('')}</select></label></div>${historyTable(from,to,vid)}<p class="history-source">Storico importato fino al 02/09/2026</p>`;
 }
+function waterHistoryFilters(){
+  return {
+    from:document.getElementById('hf')?.value||'',
+    to:document.getElementById('ht')?.value||'',
+    vehicleId:document.getElementById('hv')?.value||'all'
+  };
+}
+function filteredWaterRecords({from,to,vehicleId}){
+  return state.waterRecords.filter(r=>(!from||r.date>=from)&&(!to||r.date<=to)&&(vehicleId==='all'||r.vehicleId===vehicleId));
+}
 function historyTable(from,to,vid){
-  const records=state.waterRecords.filter(r=>(!from||r.date>=from)&&(!to||r.date<=to)&&(vid==='all'||r.vehicleId===vid));
+  const records=filteredWaterRecords({from,to,vehicleId:vid});
   const dates=[...new Set(records.map(r=>r.date))].sort().reverse();
   if(!dates.length)return '<div class="empty">Nessun controllo per i filtri selezionati.</div>';
   const all=allVehicles();
@@ -487,7 +506,7 @@ function historyTable(from,to,vid){
       ).join('')}</div></td>`;
     }).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
-function editWater(id){const r=state.waterRecords.find(x=>x.id===id);if(!r)return;openModal(`<div class="modalhead"><h3>Modifica registrazione</h3><button class="xbtn" onclick="closeModal()">×</button></div><div class="form-grid"><label class="form-field">Mezzo<input value="${esc(getVehicle(r.vehicleId)?.name||r.vehicleName)}" disabled></label><label class="form-field">Data<input id="ew-date" type="date" value="${r.date}"></label><label class="form-field full">Stato<select id="ew-status">${Object.entries(STATUS).map(([k,l])=>`<option value="${k}" ${r.status===k?'selected':''}>${l}</option>`).join('')}</select></label><label class="form-field full">Nota<textarea id="ew-note">${esc(r.note)}</textarea></label></div><div class="modal-actions"><button class="btn danger" onclick="deleteWater('${r.id}')">Elimina</button><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveWaterEdit('${r.id}')">Salva</button></div>`)}
+function editWater(id){const r=state.waterRecords.find(x=>x.id===id);if(!r)return;openModal(`<div class="modalhead"><h3>Modifica registrazione</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div><div class="form-grid"><label class="form-field">Mezzo<input value="${esc(getVehicle(r.vehicleId)?.name||r.vehicleName)}" disabled></label><label class="form-field">Data<input id="ew-date" type="date" max="${todayISO()}" value="${r.date}"></label><label class="form-field full">Stato<select id="ew-status">${Object.entries(STATUS).map(([k,l])=>`<option value="${k}" ${r.status===k?'selected':''}>${l}</option>`).join('')}</select></label><label class="form-field full">Nota<textarea id="ew-note">${esc(r.note)}</textarea></label></div><div class="modal-actions"><button class="btn danger" onclick="deleteWater('${r.id}')">Elimina</button><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveWaterEdit('${r.id}')">Salva</button></div>`)}
 function assertRecordUnchanged(current,original){
   if(JSON.stringify(current)!==JSON.stringify(original)){
     throw new Error('Questa voce è cambiata in un’altra finestra. Chiudi e riaprila prima di modificarla.');
@@ -495,7 +514,13 @@ function assertRecordUnchanged(current,original){
 }
 async function saveWaterEdit(id){
   const original=state.waterRecords.find(r=>r.id===id);
-  const date=document.getElementById('ew-date').value;
+  const dateField=document.getElementById('ew-date');
+  const date=dateField.value;
+  if(!validWaterDate(date)){
+    alert(waterDateError);
+    dateField.focus();
+    return;
+  }
   const status=document.getElementById('ew-status').value;
   const note=document.getElementById('ew-note').value.trim();
   if(!await saveArchive(archive=>{
@@ -517,7 +542,7 @@ async function deleteWater(id){
   renderHistory();
   renderDashboard();
 }
-function exportWaterCSV(){const rows=[['Data','Mezzo','Stato','Nota']];state.waterRecords.slice().sort((a,b)=>a.date.localeCompare(b.date)).forEach(r=>rows.push([r.date,getVehicle(r.vehicleId)?.name||r.vehicleName,STATUS[r.status],r.note||'']));downloadText('storico-rabbocchi.csv',rows.map(row=>row.map(csvCell).join(';')).join('\n'),'text/csv;charset=utf-8')}
+function exportWaterCSV(){const rows=[['Data','Mezzo','Stato','Nota']];filteredWaterRecords(waterHistoryFilters()).sort((a,b)=>a.date.localeCompare(b.date)).forEach(r=>rows.push([r.date,getVehicle(r.vehicleId)?.name||r.vehicleName,STATUS[r.status],r.note||'']));downloadText('storico-rabbocchi.csv',rows.map(row=>row.map(csvCell).join(';')).join('\n'),'text/csv;charset=utf-8')}
 const csvCell=s=>'"'+String(s??'').replace(/"/g,'""')+'"';
 
 let maintFilters={vehicle:'all',status:'open',type:'all',priority:'all'};
@@ -529,14 +554,18 @@ function renderMaintenance(){
     ${done.length?`${open.length?'<h3>Completate</h3>':''}<div class="list">${done.map(maintItem).join('')}</div>`:''}
     ${list.length?'':'<div class="empty">Nessuna manutenzione per i filtri selezionati.</div>'}
     ${state.historicalEvents.length?`<details class="maintenance-events"${el.querySelector('.maintenance-events')?.open?' open':''}>
-      <summary>Eventi storici</summary><div class="list">${state.historicalEvents.map(eventItem).join('')}</div>
+      <summary>Eventi storici di tutti i mezzi</summary><div class="list">${state.historicalEvents.map(eventItem).join('')}</div>
     </details>`:''}`;
 }
 function sortMaint(a,b){const pr={Urgente:0,Alta:1,Normale:2,Bassa:3};return pr[a.priority]-pr[b.priority]||(a.dueDate||'9999').localeCompare(b.dueDate||'9999')||b.dateCreated.localeCompare(a.dateCreated)}
 function maintItem(m){const v=getVehicle(m.vehicleId);const overdue=m.status!=='Completata'&&m.dueDate&&m.dueDate<todayISO();const vehicleName=v?.name||m.vehicleName||'Mezzo non specificato';return `<div class="item"><div class="item-main"><div class="item-title">${esc(vehicleName)} — ${esc(m.title)}</div><div class="item-sub">${esc(m.type)} · Inserita ${fmtDate(m.dateCreated)}${m.dueDate?` · Scadenza ${fmtDate(m.dueDate)}${overdue?' <span class="danger-text">SCADUTA</span>':''}`:''}${m.completedAt?` · Completata ${fmtDate(m.completedAt)}`:''}</div><div><span class="tag priority-color" data-priority="${esc(m.priority)}">${esc(m.priority)}</span><span class="tag ${m.status==='Completata'?'done':m.status==='In corso'?'progress':''}">${esc(m.status)}</span></div>${m.notes?`<div class="item-sub">${esc(m.notes)}</div>`:''}</div><div class="item-actions">${m.status==='Da fare'?`<button class="btn secondary small" onclick="setMaintStatus('${m.id}','In corso')">In corso</button>`:''}${m.status!=='Completata'?`<button class="btn secondary small" onclick="setMaintStatus('${m.id}','Completata')">Completa</button>`:`<button class="btn secondary small" onclick="setMaintStatus('${m.id}','Da fare')">Riapri</button>`}<button class="btn secondary small" onclick="openMaintenanceForm('${m.id}')">Modifica</button><button class="btn danger small" onclick="deleteMaintenance('${m.id}')">Elimina</button></div></div>`}
-function eventItem(e){const details=e.details?Object.entries(e.details).map(([k,v])=>`${esc(k)}: ${esc(v)}`).join(' · '):'';return `<div class="item event"><div class="item-main"><div class="item-title">${fmtDate(e.date)} — ${esc(e.type)}</div><div class="item-sub">${esc(e.description)}${details?'<br>'+details:''}${e.unassigned?'<br><b>Non assegnato a un mezzo</b>':''}</div></div>${e.unassigned?`<div class="item-actions"><button class="btn secondary small" onclick="assignHistoricalEvent('${e.id}')">Assegna a un mezzo</button></div>`:''}</div>`}
-function openMaintenanceForm(id='',prefillVehicleId=''){const m=id?state.maintenances.find(x=>x.id===id):null;const selectedVehicle=m?.vehicleId||prefillVehicleId||'';openModal(`<div class="modalhead"><h3>${m?'Modifica':'Nuova'} manutenzione</h3><button class="xbtn" onclick="closeModal()">×</button></div><div class="form-grid"><label class="form-field">Mezzo<select id="mf-vehicle">${allVehicles().filter(v=>v.active||m?.vehicleId===v.id).map(v=>`<option value="${v.id}" ${selectedVehicle===v.id?'selected':''}>${esc(v.name)}${v.active?'':' (archiviato)'}</option>`).join('')}</select></label><label class="form-field">Tipo<select id="mf-type">${TYPES.map(t=>`<option ${m?.type===t?'selected':''}>${t}</option>`).join('')}</select></label><label class="form-field full">Titolo / descrizione breve<input id="mf-title" value="${esc(m?.title||'')}" placeholder="Es. Controllare usura gomme"></label><label class="form-field">Data inserimento<input id="mf-created" type="date" value="${m?.dateCreated||todayISO()}"></label><label class="form-field">Scadenza (facoltativa)<input id="mf-due" type="date" value="${m?.dueDate||''}"></label><label class="form-field">Priorità<select id="mf-priority" class="priority-color" data-priority="${esc(m?.priority||PRIORITIES[0])}" onchange="this.dataset.priority=this.value">${PRIORITIES.map(p=>`<option ${m?.priority===p?'selected':''}>${p}</option>`).join('')}</select></label><label class="form-field">Stato<select id="mf-status">${MSTATUSES.map(s=>`<option ${m?.status===s?'selected':''}>${s}</option>`).join('')}</select></label><label class="form-field full">Note<textarea id="mf-notes">${esc(m?.notes||'')}</textarea></label></div><div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveMaintenance('${id}')">Salva</button></div>`)}
+function eventItem(e){const details=Object.entries(e.details||{}).map(([name,value])=>{
+  const owner=historicalDetailOwner(e,name,state);
+  return `${esc(owner?.name||name)}: ${esc(value)}`;
+}).join(' · ');return `<div class="item event"><div class="item-main"><div class="item-title">${fmtDate(e.date)} — ${esc(e.type)}</div><div class="item-sub">${esc(e.description)}${details?'<br>'+details:''}${e.unassigned?'<br><b>Non assegnato a un mezzo</b>':''}</div></div>${e.unassigned?`<div class="item-actions"><button class="btn secondary small" onclick="assignHistoricalEvent('${e.id}')">Assegna a un mezzo</button></div>`:''}</div>`}
+function openMaintenanceForm(id='',prefillVehicleId=''){const previousDetail=detailVehicleId;const m=id?state.maintenances.find(x=>x.id===id):null;const selectedVehicle=m?.vehicleId||prefillVehicleId||'';openModal(`<div class="modalhead"><h3>${m?'Modifica':'Nuova'} manutenzione</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div><div class="form-grid"><label class="form-field">Mezzo<select id="mf-vehicle">${allVehicles().filter(v=>v.active||m?.vehicleId===v.id).map(v=>`<option value="${v.id}" ${selectedVehicle===v.id?'selected':''}>${esc(v.name)}${v.active?'':' (archiviato)'}</option>`).join('')}</select></label><label class="form-field">Tipo<select id="mf-type">${TYPES.map(t=>`<option ${m?.type===t?'selected':''}>${t}</option>`).join('')}</select></label><label class="form-field full">Titolo / descrizione breve<input id="mf-title" value="${esc(m?.title||'')}" placeholder="Es. Controllare usura gomme"></label><label class="form-field">Data inserimento<input id="mf-created" type="date" value="${m?.dateCreated||todayISO()}"></label><label class="form-field">Scadenza (facoltativa)<input id="mf-due" type="date" value="${m?.dueDate||''}"></label><label class="form-field">Priorità<select id="mf-priority" class="priority-color" data-priority="${esc(m?.priority||PRIORITIES[0])}" onchange="this.dataset.priority=this.value">${PRIORITIES.map(p=>`<option ${m?.priority===p?'selected':''}>${p}</option>`).join('')}</select></label><label class="form-field">Stato<select id="mf-status">${MSTATUSES.map(s=>`<option ${m?.status===s?'selected':''}>${s}</option>`).join('')}</select></label><label class="form-field full">Note<textarea id="mf-notes">${esc(m?.notes||'')}</textarea></label></div><div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveMaintenance('${id}')">Salva</button></div>`,null,previousDetail)}
 async function saveMaintenance(id){
+  const returnToVehicle=maintenanceReturnVehicleId;
   const original=id?state.maintenances.find(m=>m.id===id):null;
   const value=field=>document.getElementById('mf-'+field).value;
   const vehicleId=value('vehicle'),title=value('title').trim();
@@ -557,7 +586,8 @@ async function saveMaintenance(id){
     if(previous)Object.assign(previous,record);
     else archive.maintenances.push(record);
   }))return;
-  closeModal();
+  if(returnToVehicle&&getVehicle(returnToVehicle))openVehicleDetail(returnToVehicle);
+  else closeModal();
   renderMaintenance();
   renderDashboard();
 }
@@ -570,6 +600,7 @@ async function setMaintStatus(id,status){
   }))return;
   renderMaintenance();
   renderDashboard();
+  refreshVehicleDetail();
 }
 async function deleteMaintenance(id){
   if(!confirm('Eliminare questa voce di manutenzione?'))return;
@@ -578,8 +609,9 @@ async function deleteMaintenance(id){
   }))return;
   renderMaintenance();
   renderDashboard();
+  refreshVehicleDetail();
 }
-function assignHistoricalEvent(id){const e=state.historicalEvents.find(x=>x.id===id);openModal(`<div class="modalhead"><h3>Assegna evento storico</h3><button class="xbtn" onclick="closeModal()">×</button></div><p>${esc(e.description)}</p><div class="form-grid"><label class="form-field full">Mezzo<select id="ae-vehicle">${activeVehicles().map(v=>`<option value="${v.id}">${esc(v.name)}</option>`).join('')}</select></label></div><div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="confirmAssignEvent('${id}')">Assegna</button></div>`)}
+function assignHistoricalEvent(id){const e=state.historicalEvents.find(x=>x.id===id);if(!e?.unassigned)return;const vehicles=activeVehicles();if(!vehicles.length){alert('Riattiva un mezzo per assegnare l’evento.');return}openModal(`<div class="modalhead"><h3>Assegna evento storico</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div><p>${esc(e.description)}</p><div class="form-grid"><label class="form-field full">Mezzo<select id="ae-vehicle">${vehicles.map(v=>`<option value="${v.id}">${esc(v.name)}</option>`).join('')}</select></label></div><div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="confirmAssignEvent('${id}')">Assegna</button></div>`)}
 async function confirmAssignEvent(id){
   const vehicleId=document.getElementById('ae-vehicle').value;
   if(!await saveArchive(archive=>{
@@ -594,8 +626,41 @@ async function confirmAssignEvent(id){
   renderMaintenance();
 }
 
-function historicalVehicleReference(v,archive=state){
-  return archive.historicalEvents.some(e=>e.assignedVehicleId===v.id||[v.name,...(v.previousNames||[])].some(name=>hasOwn(e.details||{},name)));
+// I nomi del registro importato si riferiscono agli ID originali, anche negli archivi con omonimi.
+const importedDetailVehicles=new Map([
+  ['Aisle Master',VIDS.aisle],['Linde Zio',VIDS.zio],['Linde Polveri',VIDS.polveri],
+  ['Linde E30',VIDS.e30],['Linde Liquidi',VIDS.liquidi],['Trasp. Elettrico',VIDS.te],
+  ['Trasp. Elett. Lungo',VIDS.tel],['Trsp. Armanni',VIDS.arm]
+]);
+function historicalDetailOwner(event,name,archive){
+  if(hasOwn(event.detailVehicleIds||{},name)){
+    return archive.vehicles.find(v=>v.id===event.detailVehicleIds[name]);
+  }
+  if(event.id==='evt-2025-04-10'||event.id==='evt-2025-06-27'){
+    const original=archive.vehicles.find(v=>v.id===importedDetailVehicles.get(name));
+    if(original)return original;
+  }
+  const matches=archive.vehicles.filter(v=>v.name===name||v.previousNames?.includes(name));
+  return matches.length===1?matches[0]:undefined;
+}
+function linkHistoricalDetails(archive){
+  for(const event of archive.historicalEvents){
+    const labels=Object.keys(event.details||{});
+    if(labels.length){
+      event.detailVehicleIds=Object.fromEntries(labels.map(name=>[name,historicalDetailOwner(event,name,archive)?.id||null]));
+    }
+  }
+}
+function historicalVehicleReference(vehicle,archive=state){
+  return archive.historicalEvents.some(event=>event.assignedVehicleId===vehicle.id||
+    Object.keys(event.details||{}).some(name=>{
+      const owner=historicalDetailOwner(event,name,archive);
+      return owner?owner.id===vehicle.id:vehicle.name===name||vehicle.previousNames?.includes(name);
+    }));
+}
+function vehicleNameExists(archive,name,exceptId){
+  const normalized=name.trim().toLocaleLowerCase('it');
+  return archive.vehicles.some(v=>v.id!==exceptId&&v.name.trim().toLocaleLowerCase('it')===normalized);
 }
 function renderVehicles(){
   const el=document.getElementById('vehicles');
@@ -627,6 +692,8 @@ async function addVehiclePrompt(){
   const name=prompt('Nome del nuovo mezzo:')?.trim();
   if(!name)return;
   if(!await saveArchive(archive=>{
+    if(vehicleNameExists(archive,name))throw new Error('Esiste già un mezzo con questo nome.');
+    linkHistoricalDetails(archive);
     archive.vehicles.push({id:uid('vehicle'),name,active:true,sort:Math.max(0,...archive.vehicles.map(v=>v.sort||0))+1});
   }))return;
   renderVehicles();
@@ -634,7 +701,7 @@ async function addVehiclePrompt(){
 }
 function renameVehicle(id){
   const v=getVehicle(id);if(!v)return;
-  openModal(`<div class="modalhead"><h3>Rinomina mezzo</h3><button class="xbtn" onclick="closeModal()">×</button></div>
+  openModal(`<div class="modalhead"><h3>Rinomina mezzo</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div>
     <div class="notice">Se sostituisci il mezzo, archivialo e aggiungi quello nuovo.</div>
     <div class="form-grid"><label class="form-field full">Nuovo nome<input id="rv-name" value="${esc(v.name)}" maxlength="80" autocomplete="off"></label></div>
     <div class="modal-actions"><button class="btn secondary" onclick="closeModal()">Annulla</button><button class="btn primary" onclick="saveVehicleRename('${id}')">Rinomina</button></div>`);
@@ -650,8 +717,8 @@ async function saveVehicleRename(id){
     assertRecordUnchanged(vehicle,original);
     const oldName=vehicle.name;
     if(newName===oldName)return false;
-    const duplicate=archive.vehicles.some(v=>v.id!==id&&v.name.trim().toLocaleLowerCase('it')===newName.toLocaleLowerCase('it'));
-    if(duplicate)throw new Error('Esiste già un mezzo con questo nome.');
+    if(vehicleNameExists(archive,newName,id))throw new Error('Esiste già un mezzo con questo nome.');
+    linkHistoricalDetails(archive);
     if(!vehicle.previousNames)vehicle.previousNames=[];
     if(!vehicle.previousNames.includes(oldName))vehicle.previousNames.push(oldName);
     vehicle.name=newName;
@@ -659,9 +726,6 @@ async function saveVehicleRename(id){
       if(record.vehicleId===id)record.vehicleName=newName;
     }
     for(const event of archive.historicalEvents){
-      if(event.details&&hasOwn(event.details,oldName)&&!hasOwn(event.details,newName)){
-        event.details=Object.fromEntries(Object.entries(event.details).map(([name,value])=>[name===oldName?newName:name,value]));
-      }
       if(event.assignedVehicleId===id){
         event.description=event.description.replace(' — assegnato manualmente a '+oldName,' — assegnato manualmente a '+newName);
       }
@@ -700,7 +764,7 @@ async function deleteVehicle(id){
   renderVehicles();
   renderDashboard();
 }
-function openVehicleDetail(id){const v=getVehicle(id);const info=waterInfo(id),recent=vehicleWater(id).slice(0,6),open=openMaint(id),done=state.maintenances.filter(m=>m.vehicleId===id&&m.status==='Completata').sort((a,b)=>(b.completedAt||'').localeCompare(a.completedAt||'')).slice(0,5);openModal(`<div class="modalhead"><h3>${esc(v.name)}</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div><div class="vehicle-detail-hero ${v.active?'':'archived'}">${vehiclePhoto(v,'vehicle-hero-img')}${v.active?'':'<span class="vehicle-archive-overlay">Archiviato</span>'}</div><div class="notice"><div class="vtop"><strong>Acqua</strong><span class="status-pill ${info.level}">${esc(info.label)}</span></div>${waterSummary(info)}</div><div class="vehicle-detail-section-head"><h3>Manutenzioni aperte</h3>${v.active?`<button class="btn primary small" onclick="openMaintenanceForm('','${id}')">+ Nuova</button>`:''}</div>${open.length?`<div class="list">${open.map(maintItem).join('')}</div>`:'<div class="empty">Nessuna manutenzione aperta.</div>'}<div class="vehicle-detail-section-head"><h3>Controlli recenti</h3></div>${recent.length?`<div class="list">${recent.map(r=>`<div class="item"><div class="item-main"><div class="item-title">${fmtDate(r.date)} — ${r.status==='parziale'?'<span class="status-pill partial">Parziale</span>':esc(STATUS[r.status])}</div>${r.note?`<div class="item-sub">${esc(r.note)}</div>`:''}</div></div>`).join('')}</div>`:'<div class="empty">Nessun controllo.</div>'}<div class="vehicle-detail-section-head"><h3>Manutenzioni completate</h3></div>${done.length?`<div class="list">${done.map(maintItem).join('')}</div>`:'<div class="empty">Nessuna manutenzione completata.</div>'}`)}
+function openVehicleDetail(id){const v=getVehicle(id);if(!v)return;const info=waterInfo(id),recent=vehicleWater(id).slice(0,6),open=openMaint(id),done=state.maintenances.filter(m=>m.vehicleId===id&&m.status==='Completata').sort((a,b)=>(b.completedAt||'').localeCompare(a.completedAt||'')).slice(0,5);openModal(`<div class="modalhead"><h3>${esc(v.name)}</h3><button class="xbtn" aria-label="Chiudi" onclick="closeModal()">×</button></div><div class="vehicle-detail-hero ${v.active?'':'archived'}">${vehiclePhoto(v,'vehicle-hero-img')}${v.active?'':'<span class="vehicle-archive-overlay">Archiviato</span>'}</div><div class="notice"><div class="vtop"><strong>Acqua</strong><span class="status-pill ${info.level}">${esc(info.label)}</span></div>${waterSummary(info)}</div><div class="vehicle-detail-section-head"><h3>Manutenzioni aperte</h3>${v.active?`<button class="btn primary small" onclick="openMaintenanceForm('','${id}')">+ Nuova</button>`:''}</div>${open.length?`<div class="list">${open.map(maintItem).join('')}</div>`:'<div class="empty">Nessuna manutenzione aperta.</div>'}<div class="vehicle-detail-section-head"><h3>Controlli recenti</h3></div>${recent.length?`<div class="list">${recent.map(r=>`<div class="item"><div class="item-main"><div class="item-title">${fmtDate(r.date)} — ${r.status==='parziale'?'<span class="status-pill partial">Parziale</span>':esc(STATUS[r.status])}</div>${r.note?`<div class="item-sub">${esc(r.note)}</div>`:''}</div></div>`).join('')}</div>`:'<div class="empty">Nessun controllo.</div>'}<div class="vehicle-detail-section-head"><h3>Manutenzioni completate</h3></div>${done.length?`<div class="list">${done.map(maintItem).join('')}</div>`:'<div class="empty">Nessuna manutenzione completata.</div>'}`,id)}
 
 function renderSettings(){const el=document.getElementById('settings');const notif=('Notification'in window)?Notification.permission:'non supportate';el.innerHTML=`<div class="section-head"><h2>Impostazioni</h2></div><div class="split"><div class="card"><h3 style="margin-top:0">Avvisi acqua</h3><div class="meta"><div><b>Giallo:</b> dal 14° giorno</div><div><b>Rosso:</b> dal 30° giorno</div><div><b>Notifiche dispositivo:</b> ${esc(notif)}</div><div>Le notifiche vengono controllate all'apertura/riattivazione e mentre l'app è aperta. Gli stati colorati restano sempre visibili.</div></div><button class="btn primary" style="margin-top:12px" onclick="enableNotifications()">Attiva notifiche</button></div><div class="card"><h3 style="margin-top:0">Backup dati</h3><div class="meta">I dati sono salvati su questo dispositivo. Il ripristino li sostituisce.</div><div class="footer-actions" style="margin-top:12px"><button class="btn secondary" onclick="backupJSON()">${archiveUnreadable?'Scarica archivio originale':'Esporta backup'}</button>${hasRecoveryCopy()?'<button class="btn secondary" onclick="exportRecoveryCopy()">Scarica copia di recupero</button>':''}<button class="btn secondary" onclick="document.getElementById('restoreFile').click()">Ripristina backup</button><input id="restoreFile" type="file" accept="application/json,.json" hidden onchange="restoreJSON(this.files[0])"></div></div></div><div class="card" style="margin-top:14px"><h3 style="margin-top:0">Informazioni dati</h3><div class="meta">Versione dati: ${state.dataVersion} · Registrazioni acqua: ${state.waterRecords.length} · Mezzi: ${state.vehicles.length} · Manutenzioni: ${state.maintenances.length}</div></div>`}
 async function enableNotifications(){
@@ -746,10 +810,30 @@ async function restoreJSON(file){
   alert('Backup ripristinato.');
 }
 function downloadText(name,text,type){const blob=new Blob([text],{type});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
-function openModal(html){document.getElementById('modalContent').innerHTML=html;document.getElementById('modal').classList.add('open');document.getElementById('modal').setAttribute('aria-hidden','false')}
+let detailVehicleId=null;
+let maintenanceReturnVehicleId=null;
+let modalOpener=null;
 let archiveChangedWhileModalOpen=false;
+function openModal(html,vehicleId=null,returnVehicleId=null){
+  const modal=document.getElementById('modal');
+  const content=document.getElementById('modalContent');
+  if(!modal.classList.contains('open'))modalOpener=document.activeElement;
+  detailVehicleId=vehicleId;
+  maintenanceReturnVehicleId=returnVehicleId;
+  content.innerHTML=html;
+  modal.classList.add('open');
+  modal.setAttribute('aria-hidden','false');
+  const heading=content.querySelector('.modalhead h3');
+  if(heading){
+    heading.id='modal-title';
+    heading.tabIndex=-1;
+    heading.focus();
+  }
+}
 function closeModal(){
   const modal=document.getElementById('modal');
+  detailVehicleId=null;
+  maintenanceReturnVehicleId=null;
   modal.classList.remove('open');
   modal.setAttribute('aria-hidden','true');
   if(archiveChangedWhileModalOpen){
@@ -757,14 +841,73 @@ function closeModal(){
     refreshArchive();
     renderPage(document.querySelector('.section.active').id);
   }
+  if(modalOpener?.isConnected)modalOpener.focus();
+  else document.querySelector('[aria-current="page"]')?.focus();
+  modalOpener=null;
+}
+function refreshVehicleDetail(){
+  if(!detailVehicleId)return;
+  const box=document.querySelector('#modal .modalbox');
+  const scrollTop=box.scrollTop;
+  openVehicleDetail(detailVehicleId);
+  box.scrollTop=scrollTop;
 }
 document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal()});
+document.addEventListener('keydown',event=>{
+  const modal=document.getElementById('modal');
+  if(!modal.classList.contains('open'))return;
+  if(event.key==='Escape'){
+    event.preventDefault();
+    closeModal();
+  }else if(event.key==='Tab'){
+    const items=[...modal.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, a[href]')]
+      .filter(el=>el.getClientRects().length);
+    if(!items.length){event.preventDefault();return}
+    const index=items.indexOf(document.activeElement);
+    const heading=modal.querySelector('#modal-title');
+    if(index===-1&&document.activeElement===heading&&!event.shiftKey)return;
+    if(index===-1||(event.shiftKey?index===0:index===items.length-1)){
+      event.preventDefault();
+      (event.shiftKey?items[items.length-1]:items[0]).focus();
+    }
+  }
+});
 
+let displayedDay=todayISO();
+let midnightTimer;
+function refreshDailyStatus(){
+  const today=todayISO();
+  if(displayedDay!==today){
+    displayedDay=today;
+    for(const field of document.querySelectorAll('#controlDate,#ew-date'))field.max=today;
+    renderDashboard();
+    const currentPage=document.querySelector('.section.active').id;
+    if(currentPage==='maintenance')renderMaintenance();
+    refreshVehicleDetail();
+  }
+  checkNotifications();
+}
+function scheduleMidnightRefresh(){
+  clearTimeout(midnightTimer);
+  const midnight=new Date();
+  midnight.setHours(24,0,0,50);
+  midnightTimer=setTimeout(()=>{
+    refreshDailyStatus();
+    scheduleMidnightRefresh();
+  },Math.max(0,midnight-Date.now()));
+}
 
 renderDashboard();
 checkNotifications();
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkNotifications()});
-setInterval(checkNotifications,60*60*1000);
+scheduleMidnightRefresh();
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'){
+    refreshDailyStatus();
+    scheduleMidnightRefresh();
+  }
+});
+window.addEventListener('focus',refreshDailyStatus);
+setInterval(refreshDailyStatus,60*60*1000);
 window.addEventListener('storage',event=>{
   if(event.storageArea!==localStorage||(event.key!==STORAGE_KEY&&event.key!==null))return;
   if(document.getElementById('modal').classList.contains('open')){
