@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rabbocchi-v3-linde-image';
+const CACHE_NAME = 'rabbocchi-v4-controlli';
 
 const ASSETS = [
   './',
@@ -27,13 +27,14 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.map(k => (k === CACHE_NAME ? null : caches.delete(k))));
-    self.clients.claim();
+    const previousVersions = keys.filter(key => key.startsWith('rabbocchi-') && key !== CACHE_NAME);
+    await Promise.all(previousVersions.map(key => caches.delete(key)));
+    await self.clients.claim();
   })());
 });
 
 self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET') return;
+  if (event.request.method !== 'GET' || !event.request.url.startsWith(self.registration.scope)) return;
 
   event.respondWith((async () => {
     try {
@@ -44,10 +45,11 @@ self.addEventListener('fetch', event => {
       }
       return response;
     } catch (e) {
-      const cached = await caches.match(event.request);
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(event.request);
       if (cached) return cached;
       if (event.request.mode === 'navigate') {
-        return (await caches.match('./index.html')) || (await caches.match('./'));
+        return (await cache.match('./index.html')) || (await cache.match('./'));
       }
       throw e;
     }
