@@ -58,7 +58,7 @@
     .vehicle-card{display:flex;flex-direction:column;gap:10px}.vehicle-card .meta{margin-top:0}.vehicle-card .maintenance-badge{align-self:flex-start;margin-top:0}
     .vehicle-details-button{min-height:44px;display:flex;align-items:center;gap:10px;min-width:0;border:0;background:transparent;color:inherit;text-align:left;padding:0}.vehicle-details-button .vname{overflow-wrap:anywhere}
     .vehicle-card .vtop{align-items:center;flex-wrap:wrap}.detail-arrow{color:var(--muted);font-size:20px}
-    .vehicle-card .btn{width:100%;margin-top:auto}.vehicle-info{display:grid;gap:2px}.water-meta{font-size:13px;color:#334155}
+    .vehicle-card .btn{width:100%;margin-top:auto}.vehicle-info{display:grid;gap:2px}.water-meta{font-size:13px;color:#334155}.water-meta strong{color:var(--text);font-size:14px}.water-meta .status-pill.partial{display:inline-block}
     .control-form .control-card{margin-bottom:10px}.control-form .control-card:only-child{padding:0;border:0}.control-form .date-row{margin-bottom:0}
     .control-form .modal-actions{position:sticky;bottom:0;background:#fff;padding:8px 0;margin-top:8px}
     .control-form .modal-actions .btn{width:100%}.control-options{margin:8px 0;color:#475569;font-size:14px}
@@ -175,12 +175,11 @@ function waterInfo(id){
   const records=vehicleWater(id);
   const latest=records[0]||null;
   const refill=records.find(r=>r.status==='rabboccato')||null;
-  const lastNo=records.find(r=>r.status==='non_necessario')||null;
   const lastIntervention=records.find(r=>r.status==='rabboccato'||r.status==='parziale');
   const partial=lastIntervention?.status==='parziale';
   const days=refill?daysBetween(refill.date):null;
   const suspended=latest?.status==='guasto';
-  const info={latest,refill,lastNo,partial,days,suspended};
+  const info={refill,lastIntervention,partial,days,suspended};
   if(suspended)return {...info,level:'gray',label:'Fuori servizio'};
   if(days>=30)return {...info,level:'red',label:'Da rabboccare'};
   if(partial)return {...info,level:'partial',label:'Parziale'};
@@ -227,11 +226,15 @@ function renderDashboard(){
 }
 
 function waterSummary(info){
-  const age=info.days===0?'oggi':info.days===1?'1 giorno fa':info.days>1?`${info.days} giorni fa`:'';
+  const last=info.lastIntervention;
+  if(!last)return '<div class="water-meta">Ultimo rabbocco: —</div>';
+  const days=info.partial?daysBetween(last.date):info.days;
+  const age=days===0?'Oggi':days===1?'1 giorno fa':days>1?`${days} giorni fa`:'';
   return `<div class="vehicle-info water-meta">
-    <div>Ultimo completo: ${info.refill?fmtDate(info.refill.date)+(age?' · '+age:''):'—'}</div>
-    ${info.lastNo?`<div>Ultimo «Non necessario»: ${fmtDate(info.lastNo.date)}</div>`:''}
-    ${info.partial && info.level!=='partial'?'<div>Ultimo rabbocco <span class="status-pill partial">Parziale</span></div>':''}
+    <div>Ultimo rabbocco: <strong>${fmtDate(last.date)}${age?' · '+age:''}</strong>
+      ${info.partial && info.level!=='partial'?'<span class="status-pill partial">Parziale</span>':''}
+    </div>
+    ${info.partial && info.refill?`<div>Ultimo completo: ${fmtDate(info.refill.date)}</div>`:''}
   </div>`;
 }
 
